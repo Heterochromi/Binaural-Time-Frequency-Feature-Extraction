@@ -6,6 +6,7 @@ import torchaudio
 import torchaudio.transforms as T
 
 
+
 @dataclass
 class BtffBatch:
     """
@@ -96,6 +97,8 @@ class BtffBatchProcessor:
         n_mels=128,
         fmin=0,
         fmax=16000,
+        sample_rate=44100,
+        hop_size: Optional[int] = None,
         device="cpu" or "cuda" or None,
         batch_size=32,
     ):
@@ -109,9 +112,12 @@ class BtffBatchProcessor:
         self.fmin = fmin
         self.fmax = fmax
         self.batch_size = batch_size
-        self.hop_size = round(n_fft / 4)
+        if hop_size is not None:
+            self.hop_size = hop_size
+        else:
+            self.hop_size = round(n_fft / 4)
         self.eps = 1e-6
-
+        self.sample_rate = sample_rate
         # These will be initialized when we know the sample rate
         self.sr = None
         self.stft_transform = None
@@ -322,7 +328,9 @@ class BtffBatchProcessor:
 
     def process_files(
         self,
-        audio_paths: List[str],
+        # audio_paths: List[str],
+        waveforms: torch.Tensor, # [batch, 2, samples]
+        sample_rate: int = 44100,
         itd_start_freq=0,
         itd_stop_freq=1500,
         ild_start_freq=5000,
@@ -362,14 +370,16 @@ class BtffBatchProcessor:
             >>>     # Access by sample
             >>>     sample_0_features = batch[0]  # Dict of all features for first sample
         """
-        self._current_files = audio_paths
-        num_files = len(audio_paths)
+        self._current_files = waveforms
+        num_files = waveforms.shape[0]
+
+        self._initialize_transforms(sample_rate)
 
         for i in range(0, num_files, self.batch_size):
-            batch_paths = audio_paths[i : i + self.batch_size]
-
-            # Load batch
-            left_batch, right_batch = self.load_batch(batch_paths)
+            batch_waveforms = waveforms[i : i + self.batch_size]
+            left_batch = batch_waveforms[:, 0, :]
+            right_batch = batch_waveforms[:, 1, :]
+            batch_paths = []  # Placeholder for paths since they are not loaded from disk
 
             # Compute spectrograms
             spectrograms = self._compute_spectrogram_data(left_batch, right_batch)
@@ -421,6 +431,79 @@ class BtffBatchProcessor:
                 paths=batch_paths,
                 batch_size=len(batch_paths),
             )
+    def process_direct_batch(
+        self,
+        # audio_paths: List[str],
+        waveforms: torch.Tensor, # [batch, 2, samples]
+        sample_rate: int = 44100,
+        itd_start_freq=0,
+        itd_stop_freq=1500,
+        ild_start_freq=5000,
+        sc_map_start_freq=5000,
+    ):
+        """
+        Process audio files in batches (like PyTorch DataLoader).
+
+        Args:
+            audio_paths: List of paths to audio files
+            itd_start_freq: Start frequency for ITD computation (Hz)
+            itd_stop_freq: Stop frequency for ITD computation (Hz)
+            ild_start_freq: Start frequency for ILD computation (Hz)
+            sc_map_start_freq: Start frequency for SC map computation (Hz)
+
+        returns:
+            direct- features: Stacked tensor [batch, 8, n_mels, time_frames]
+
+        Example:
+            >>> processor = BtffBatchProcessor(batch_size=16, device='cuda')
+            >>>
+            >>> # Iterate over batches (like DataLoader)
+            >>> for batch in processor.process_files(audio_paths):
+            >>>     # Access as tensor
+            >>>     all_features = batch.features  # [16, 8, 128, time]
+            >>>
+            >>>     # Access individual features
+            >>>     itd = batch['itd']  # [16, 128, time]
+            >>>
+            >>>     # Move to GPU
+            >>>     batch = batch.to('cuda')
+            >>>
+            >>>     # Access by sample
+            >>>     sample_0_features = batch[0]  # Dict of all features for first sample
+        """
+        self._current_files = waveforms
+
+        self._initialize_transforms(sample_rate)
+        left_batch = waveforms[:, 0, :]
+        right_batch = waveforms[:, 1, :]
+        # Compute spectrograms
+        spectrograms = self._compute_spectrogram_data(left_batch, right_batch)
+        # Compute all features
+        itd = self.ITD_spect_batch(spectrograms, itd_start_freq, itd_stop_freq)
+        ild = self.ILD_spect_batch(spectrograms, ild_start_freq)
+        mel_left_spec, mel_right_spec = self.mel_spect_batch(spectrograms)
+        # V-maps
+        v_map_left = self.v_map_batch(mel_left_spec)
+        v_map_right = self.v_map_batch(mel_right_spec)
+        # SC-maps
+        sc_map_left, sc_map_right = self.sc_map_batch(
+            spectrograms, sc_map_start_freq
+        )
+        stacked_features = torch.stack(
+            [
+                itd,
+                ild,
+                mel_left_spec,
+                mel_right_spec,
+                v_map_left,
+                v_map_right,
+                sc_map_left,
+                sc_map_right,
+            ],
+            dim=1,
+        )
+        return stacked_features
+
 
     def __call__(self, audio_paths: List[str], **kwargs):
         """
